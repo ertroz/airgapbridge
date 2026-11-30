@@ -265,7 +265,7 @@ func EnsureCloudflaredInstalled() error {
 	default:
 		hint = "  Linux:   https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
 	}
-	return fmt.Errorf("\"cloudflared\" is not installed or not in PATH.\nInstall it to use \"airgapbridge qa\":\n%s", hint)
+	return fmt.Errorf("\"cloudflared\" is not installed or not in PATH.\nInstall it to use \"agb qa\":\n%s", hint)
 }
 
 func StartCloudflaredTunnel(localPort int, timeout time.Duration, protocol ...string) (*Instance, error) {

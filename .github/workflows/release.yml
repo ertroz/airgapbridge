@@ -27,38 +27,38 @@ jobs:
           mkdir -p dist stage
 
           # Linux amd64
-          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/airgapbridge-linux-amd64 ./cmd/airgapbridge
-          cp dist/airgapbridge-linux-amd64 stage/airgapbridge
-          (cd stage && zip -q ../dist/airgapbridge-linux-amd64.zip airgapbridge)
-          rm -f stage/airgapbridge
+          GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/agb-linux-amd64 ./cmd/agb
+          cp dist/agb-linux-amd64 stage/agb
+          (cd stage && zip -q ../dist/agb-linux-amd64.zip agb)
+          rm -f stage/agb
 
           # macOS arm64 (Apple Silicon)
-          GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o dist/airgapbridge-darwin-arm64 ./cmd/airgapbridge
-          cp dist/airgapbridge-darwin-arm64 stage/airgapbridge
-          (cd stage && zip -q ../dist/airgapbridge-darwin-arm64.zip airgapbridge)
-          rm -f stage/airgapbridge
+          GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o dist/agb-darwin-arm64 ./cmd/agb
+          cp dist/agb-darwin-arm64 stage/agb
+          (cd stage && zip -q ../dist/agb-darwin-arm64.zip agb)
+          rm -f stage/agb
 
           # macOS amd64 (Intel)
-          GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o dist/airgapbridge-darwin-amd64 ./cmd/airgapbridge
-          cp dist/airgapbridge-darwin-amd64 stage/airgapbridge
-          (cd stage && zip -q ../dist/airgapbridge-darwin-amd64.zip airgapbridge)
-          rm -f stage/airgapbridge
+          GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o dist/agb-darwin-amd64 ./cmd/agb
+          cp dist/agb-darwin-amd64 stage/agb
+          (cd stage && zip -q ../dist/agb-darwin-amd64.zip agb)
+          rm -f stage/agb
 
           # Windows amd64
-          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/airgapbridge-windows-amd64.exe ./cmd/airgapbridge
-          cp dist/airgapbridge-windows-amd64.exe stage/airgapbridge.exe
-          (cd stage && zip -q ../dist/airgapbridge-windows-amd64.zip airgapbridge.exe)
-          rm -f stage/airgapbridge.exe
+          GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o dist/agb-windows-amd64.exe ./cmd/agb
+          cp dist/agb-windows-amd64.exe stage/agb.exe
+          (cd stage && zip -q ../dist/agb-windows-amd64.zip agb.exe)
+          rm -f stage/agb.exe
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/airgapbridge-linux-amd64
-            dist/airgapbridge-linux-amd64.zip
-            dist/airgapbridge-darwin-arm64
-            dist/airgapbridge-darwin-arm64.zip
-            dist/airgapbridge-darwin-amd64
-            dist/airgapbridge-darwin-amd64.zip
-            dist/airgapbridge-windows-amd64.exe
-            dist/airgapbridge-windows-amd64.zip
+            dist/agb-linux-amd64
+            dist/agb-linux-amd64.zip
+            dist/agb-darwin-arm64
+            dist/agb-darwin-arm64.zip
+            dist/agb-darwin-amd64
+            dist/agb-darwin-amd64.zip
+            dist/agb-windows-amd64.exe
+            dist/agb-windows-amd64.zip

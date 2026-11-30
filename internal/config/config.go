@@ -214,7 +214,7 @@ func Load(cwd string) (*Config, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("missing %s in %s; run \"airgapbridge init\" first", ConfigFilename, cwd)
+			return nil, fmt.Errorf("missing %s in %s; run \"agb init\" first", ConfigFilename, cwd)
 		}
 		return nil, err
 	}
@@ -381,7 +381,7 @@ func RunInitWizard(cwd string, opts InitOptions) (*Config, error) {
 			bypassPaths = splitCSV(bpAns)
 		}
 	} else if sitURL == "" {
-		return nil, errors.New("missing --sit-url in non-interactive mode (example: airgapbridge init --sit-url https://sit-app.company.com)")
+		return nil, errors.New("missing --sit-url in non-interactive mode (example: agb init --sit-url https://sit-app.company.com)")
 	}
 
 	normURL, err := NormalizeSitURL(sitURL)
