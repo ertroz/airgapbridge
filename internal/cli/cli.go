@@ -26,7 +26,11 @@ import (
 const Version = "1.3.0"
 
 func resolveCLIName(arg0 string) string {
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(arg0)), ".exe")
+	base := arg0
+	if idx := strings.LastIndexAny(base, `/\`); idx != -1 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
 	if base == "airgapbridge" {
 		return "airgapbridge"
 	}
