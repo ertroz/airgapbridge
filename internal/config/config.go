@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	ConfigFilename   = "airgapbridge.config.json"
-	DefaultProxyPort = 8899
+	ConfigFilename    = "airgapbridge.config.json"
+	DefaultProxyPort  = 8899
 	DefaultViteQAPort = 4173
 )
 
@@ -56,20 +56,23 @@ type InitOptions struct {
 	Yes          bool
 }
 
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
 func NormalizeSitURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("SIT URL cannot be empty")
 	}
-	if !strings.HasPrefix(strings.ToLower(trimmed), "http://") &&
-		!strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+	if !hasPrefixFold(trimmed, "http://") && !hasPrefixFold(trimmed, "https://") {
 		trimmed = "https://" + trimmed
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" {
 		return "", fmt.Errorf("invalid SIT URL %q (expected e.g. https://sit-app.company.com)", raw)
 	}
-	return fmt.Sprintf("%s://%s", u.Scheme, u.Host), nil
+	return u.Scheme + "://" + u.Host, nil
 }
 
 func DetectFramework(cwd string) (Framework, int) {
@@ -129,12 +132,14 @@ var (
 
 func CheckFrameworkCompatibility(cwd, sitURL string) {
 	fw, _ := DetectFramework(cwd)
-	sitHost := "sit-app.company.com"
-	if norm, err := NormalizeSitURL(sitURL); err == nil {
-		if u, err := url.Parse(norm); err == nil && u.Hostname() != "" {
-			sitHost = u.Hostname()
-		}
+	CheckFrameworkCompatibilityFor(cwd, sitURL, fw)
+}
+
+func CheckFrameworkCompatibilityFor(cwd, sitURL string, fw Framework) {
+	if fw != FrameworkNextJS && fw != FrameworkVite {
+		return
 	}
+	sitHost := extractSitHostOrDefault(sitURL)
 
 	switch fw {
 	case FrameworkNextJS:
@@ -179,15 +184,14 @@ func CheckFrameworkCompatibility(cwd, sitURL string) {
 
 func CheckQABuildCompatibility(cwd, sitURL string) {
 	fw, _ := DetectFramework(cwd)
+	CheckQABuildCompatibilityFor(cwd, sitURL, fw)
+}
+
+func CheckQABuildCompatibilityFor(cwd, sitURL string, fw Framework) {
 	if fw != FrameworkVite {
 		return
 	}
-	sitHost := "sit-app.company.com"
-	if norm, err := NormalizeSitURL(sitURL); err == nil {
-		if u, err := url.Parse(norm); err == nil && u.Hostname() != "" {
-			sitHost = u.Hostname()
-		}
-	}
+	sitHost := extractSitHostOrDefault(sitURL)
 	for _, name := range []string{"vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"} {
 		p := filepath.Join(cwd, name)
 		data, err := os.ReadFile(p)
@@ -207,6 +211,15 @@ func CheckQABuildCompatibility(cwd, sitURL string) {
 			return
 		}
 	}
+}
+
+func extractSitHostOrDefault(sitURL string) string {
+	if norm, err := NormalizeSitURL(sitURL); err == nil {
+		if u, err := url.Parse(norm); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	return "sit-app.company.com"
 }
 
 func Load(cwd string) (*Config, error) {
@@ -232,22 +245,36 @@ func Load(cwd string) (*Config, error) {
 	}
 	cfg.SitURL = normURL
 
-	fw, defPort := DetectFramework(cwd)
-	detectedPM := pm.DetectPackageManager(cwd)
+	needDevCmd := strings.TrimSpace(cfg.DevCommand) == ""
+	needBuildCmd := strings.TrimSpace(cfg.BuildCommand) == ""
+	needQACmd := strings.TrimSpace(cfg.QACommand) == ""
+
+	// Lazily detect framework / package manager only when fallback defaults are needed.
+	var (
+		fw      Framework
+		defPort int
+	)
+	if cfg.LocalPort <= 0 || cfg.QAPort <= 0 || needQACmd {
+		fw, defPort = DetectFramework(cwd)
+	}
+	var detectedPM pm.PackageManager
+	if needDevCmd || needBuildCmd || needQACmd {
+		detectedPM = pm.DetectPackageManager(cwd)
+	}
 
 	if cfg.LocalPort <= 0 {
 		cfg.LocalPort = defPort
 	}
-	if strings.TrimSpace(cfg.DevCommand) == "" {
+	if needDevCmd {
 		cfg.DevCommand = pm.DefaultDevCommand(detectedPM)
 	}
 	if cfg.QAPort <= 0 {
 		cfg.QAPort = DefaultQAPort(fw, cfg.LocalPort)
 	}
-	if strings.TrimSpace(cfg.BuildCommand) == "" {
+	if needBuildCmd {
 		cfg.BuildCommand = pm.DefaultBuildCommand(detectedPM)
 	}
-	if strings.TrimSpace(cfg.QACommand) == "" {
+	if needQACmd {
 		cfg.QACommand = DefaultQACommand(detectedPM, fw)
 	}
 	if cfg.BypassPaths == nil {

@@ -2,6 +2,7 @@ package pm
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,9 +50,6 @@ func DetectPackageManager(cwd string) PackageManager {
 	}
 	if fileExists(filepath.Join(cwd, "pnpm-lock.yaml")) {
 		return Pnpm
-	}
-	if fileExists(filepath.Join(cwd, "package-lock.json")) {
-		return Npm
 	}
 	return Npm
 }
@@ -123,14 +122,29 @@ func AppendPortFlagIfDefaultPreview(command string, port int) string {
 }
 
 func IsPortListening(port int) bool {
-	addrs := []string{
-		fmt.Sprintf("127.0.0.1:%d", port),
-		fmt.Sprintf("[::1]:%d", port),
-	}
+	portStr := strconv.Itoa(port)
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+
+	addrs := [2]string{"127.0.0.1:" + portStr, "[::1]:" + portStr}
+	resCh := make(chan bool, len(addrs))
+
+	var dialer net.Dialer
 	for _, addr := range addrs {
-		conn, err := net.DialTimeout("tcp", addr, 350*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
+		go func(target string) {
+			conn, err := dialer.DialContext(ctx, "tcp", target)
+			if err == nil {
+				_ = conn.Close()
+				resCh <- true
+				return
+			}
+			resCh <- false
+		}(addr)
+	}
+
+	for range addrs {
+		if <-resCh {
+			cancel()
 			return true
 		}
 	}
@@ -139,20 +153,43 @@ func IsPortListening(port int) bool {
 
 func WaitForPort(port int, timeout time.Duration, exitCh <-chan error) error {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	interval := 50 * time.Millisecond
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	for {
 		if IsPortListening(port) {
 			return nil
 		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("timed out waiting for server on port %d", port)
+		}
+		wait := interval
+		if remaining < wait {
+			wait = remaining
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
+
 		select {
 		case err := <-exitCh:
 			if err != nil {
 				return fmt.Errorf("server exited prematurely: %w", err)
 			}
 			return errors.New("server exited prematurely before port became ready")
-		case <-time.After(250 * time.Millisecond):
+		case <-timer.C:
+		}
+
+		if interval < 150*time.Millisecond {
+			interval += 25 * time.Millisecond
 		}
 	}
-	return fmt.Errorf("timed out waiting for server on port %d", port)
 }
 
 func RunBuild(ctx context.Context, command, cwd string, interactive bool) error {
@@ -288,11 +325,20 @@ func SpawnServerWithOptions(command, cwd, logPrefix string, interactive bool, ex
 		return nil, nil, err
 	}
 
-	go pipePrefixed(stdout, os.Stdout, logPrefix)
-	go pipePrefixed(stderr, os.Stderr, logPrefix)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		pipePrefixed(stdout, os.Stdout, logPrefix)
+	}()
+	go func() {
+		defer wg.Done()
+		pipePrefixed(stderr, os.Stderr, logPrefix)
+	}()
 
 	exitCh := make(chan error, 1)
 	go func() {
+		wg.Wait()
 		exitCh <- cmd.Wait()
 	}()
 
@@ -301,12 +347,20 @@ func SpawnServerWithOptions(command, cwd, logPrefix string, interactive bool, ex
 
 func pipePrefixed(r io.Reader, w io.Writer, prefix string) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+
+	prefixBytes := []byte(prefix + " ")
+	lineBuf := make([]byte, 0, 256)
+
 	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) != "" {
-			_, _ = fmt.Fprintf(w, "%s %s\n", prefix, line)
+		raw := scanner.Bytes()
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
 		}
+		lineBuf = append(lineBuf[:0], prefixBytes...)
+		lineBuf = append(lineBuf, raw...)
+		lineBuf = append(lineBuf, '\n')
+		_, _ = w.Write(lineBuf)
 	}
 }
 

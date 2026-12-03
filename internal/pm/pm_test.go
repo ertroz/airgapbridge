@@ -2,9 +2,11 @@ package pm
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDetectPackageManagerPriority(t *testing.T) {
@@ -111,7 +113,7 @@ func TestRunBuild(t *testing.T) {
 	}
 }
 
-func TestSpawnDevServerWithOptions(t *testing.T) {
+func TestSpawnDevServerWithOptionsAndKillProcessTreeRaceFree(t *testing.T) {
 	dir := t.TempDir()
 	cmd, exitCh, err := SpawnDevServerWithOptions("echo ok", dir, false)
 	if err != nil {
@@ -122,6 +124,34 @@ func TestSpawnDevServerWithOptions(t *testing.T) {
 	}
 	if err := <-exitCh; err != nil {
 		t.Fatalf("expected clean exit, got %v", err)
+	}
+
+	// Verify KillProcessTree on a long-running process is fast and race-free under -race.
+	sleepCmd, sleepExitCh, err := SpawnDevServerWithOptions("sleep 30", dir, false)
+	if err != nil {
+		t.Fatalf("spawn sleep failed: %v", err)
+	}
+	start := time.Now()
+	KillProcessTree(sleepCmd)
+	<-sleepExitCh
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("KillProcessTree took too long: %s", elapsed)
+	}
+}
+
+func TestIsPortListeningAndWaitForPort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	defer ln.Close()
+
+	if !IsPortListening(port) {
+		t.Fatalf("expected port %d to be listening", port)
+	}
+	if err := WaitForPort(port, time.Second, nil); err != nil {
+		t.Fatalf("WaitForPort failed on listening port: %v", err)
 	}
 }
 

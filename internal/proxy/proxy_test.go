@@ -79,7 +79,7 @@ func TestProxyInterceptsSitHTTPAndWebSocketAndPassesThroughOthers(t *testing.T) 
 		SitURL:      "https://sit-app.company.com",
 		LocalPort:   localPort,
 		ProxyPort:   0,
-		BypassPaths: []string{"^/api/auth/.*"},
+		BypassPaths: []string{"^/api/auth/.*", "^/login/callback.*"},
 	})
 	if err != nil {
 		t.Fatalf("proxy.Start failed: %v", err)
@@ -88,7 +88,7 @@ func TestProxyInterceptsSitHTTPAndWebSocketAndPassesThroughOthers(t *testing.T) 
 
 	proxyAddr := fmt.Sprintf("127.0.0.1:%d", srv.ProxyPort)
 
-	// Test A: CONNECT sit-app.company.com:443 -> TLS -> HTTP request
+	// Test A: CONNECT sit-app.company.com:443 -> TLS -> HTTP/1.1 request
 	conn, err := net.Dial("tcp", proxyAddr)
 	if err != nil {
 		t.Fatal(err)
@@ -125,6 +125,31 @@ func TestProxyInterceptsSitHTTPAndWebSocketAndPassesThroughOthers(t *testing.T) 
 
 	if payload["url"] != "/hello?x=1" || payload["host"] != "sit-app.company.com" || payload["origin"] != "https://sit-app.company.com" {
 		t.Fatalf("unexpected proxied payload: %+v", payload)
+	}
+
+	// Test A2: HTTP/2 multiplexing over intercepted CONNECT TLS tunnel
+	proxyURL, _ := url.Parse("http://" + proxyAddr)
+	h2Client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	defer h2Client.CloseIdleConnections()
+
+	h2Resp, err := h2Client.Get("https://sit-app.company.com/vite/module.js")
+	if err != nil {
+		t.Fatalf("HTTP/2 proxied request failed: %v", err)
+	}
+	var h2Payload map[string]string
+	_ = json.NewDecoder(h2Resp.Body).Decode(&h2Payload)
+	_ = h2Resp.Body.Close()
+	if h2Resp.ProtoMajor != 2 {
+		t.Fatalf("expected HTTP/2 over intercepted TLS proxy, got %s", h2Resp.Proto)
+	}
+	if h2Payload["url"] != "/vite/module.js" || h2Payload["host"] != "sit-app.company.com" {
+		t.Fatalf("unexpected HTTP/2 payload: %+v", h2Payload)
 	}
 
 	// Test B: CONNECT sit-app.company.com:443 -> TLS -> WebSocket Upgrade (HMR)
@@ -175,5 +200,94 @@ func TestProxyInterceptsSitHTTPAndWebSocketAndPassesThroughOthers(t *testing.T) 
 	_ = ptConn.Close()
 	if string(ptOut) != "PASSTHROUGH:PING" {
 		t.Fatalf("expected PASSTHROUGH:PING, got %q", string(ptOut))
+	}
+}
+
+func TestBuildBypassMatcher(t *testing.T) {
+	matcher, err := buildBypassMatcher([]string{"^/api/auth/.*", "^/login/callback.*"})
+	if err != nil {
+		t.Fatalf("buildBypassMatcher failed: %v", err)
+	}
+	if !matcher("/api/auth/session") {
+		t.Fatal("expected /api/auth/session to bypass")
+	}
+	if !matcher("/login/callback?code=123") {
+		t.Fatal("expected /login/callback?code=123 to bypass")
+	}
+	if matcher("/dashboard/overview") {
+		t.Fatal("expected /dashboard/overview not to bypass")
+	}
+
+	if _, err := buildBypassMatcher([]string{"[invalid"}); err == nil {
+		t.Fatal("expected error for invalid regex")
+	}
+}
+
+func BenchmarkBuildBypassMatcher(b *testing.B) {
+	matcher, err := buildBypassMatcher([]string{"^/api/auth/.*", "^/login/callback.*", "^/oauth2/.*"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	urls := []string{
+		"/_next/static/chunks/main-app.js",
+		"/dashboard/orders/42",
+		"/api/v1/users?page=1&limit=20",
+		"/api/auth/callback/azure-ad?code=abc",
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = matcher(urls[i%len(urls)])
+	}
+}
+
+func BenchmarkProxyInterceptedHTTPS(b *testing.B) {
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer localSrv.Close()
+
+	localURL, _ := url.Parse(localSrv.URL)
+	var localPort int
+	_, _ = fmt.Sscanf(localURL.Port(), "%d", &localPort)
+
+	srv, err := Start(Options{
+		SitURL:      "https://sit-app.company.com",
+		LocalPort:   localPort,
+		ProxyPort:   0,
+		BypassPaths: []string{"^/api/auth/.*", "^/login/callback.*"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer srv.Close()
+
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", srv.ProxyPort))
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	// Warm connection
+	resp, err := client.Get("https://sit-app.company.com/health")
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		resp, err := client.Get("https://sit-app.company.com/assets/chunk.js")
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
 	}
 }

@@ -30,11 +30,13 @@ func removeProfileDir(dir string) {
 	if dir == "" {
 		return
 	}
+	delay := 50 * time.Millisecond
 	for i := 0; i < 4; i++ {
 		if err := os.RemoveAll(dir); err == nil {
 			return
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(delay)
+		delay *= 2
 	}
 }
 

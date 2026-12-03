@@ -98,6 +98,21 @@ Run "%s <command> --help" for command-specific flags.
 `, cliName, Version, cliName, config.ConfigFilename, cliName)
 }
 
+func runParallelCleanup(fns ...func()) {
+	var wg sync.WaitGroup
+	for _, fn := range fns {
+		if fn == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(f func()) {
+			defer wg.Done()
+			f()
+		}(fn)
+	}
+	wg.Wait()
+}
+
 func runInit(cliName string, args []string) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	sitURL := fs.String("sit-url", "", "Target SIT frontend URL (e.g. https://sit-app.company.com)")
@@ -188,15 +203,20 @@ func runDev(args []string) error {
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
+			var tasks []func()
 			if browserInst != nil {
-				browserInst.Close()
+				b := browserInst
+				tasks = append(tasks, b.Close)
 			}
 			if proxySrv != nil {
-				_ = proxySrv.Close()
+				p := proxySrv
+				tasks = append(tasks, func() { _ = p.Close() })
 			}
 			if devCmd != nil {
-				pm.KillProcessTree(devCmd)
+				c := devCmd
+				tasks = append(tasks, func() { pm.KillProcessTree(c) })
 			}
+			runParallelCleanup(tasks...)
 		})
 	}
 	defer cleanup()
@@ -225,6 +245,7 @@ func runDev(args []string) error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	if !*noBrowser {
 		browserInst, err = browser.LaunchIsolated(cfg.SitURL, proxySrv.ProxyPort, *browserFlag)
@@ -310,18 +331,24 @@ func runQA(args []string) error {
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
+			var tasks []func()
 			if tunInst != nil {
-				tunInst.Close()
+				t := tunInst
+				tasks = append(tasks, t.Close)
 			}
 			if offloadSrv != nil {
-				_ = offloadSrv.Close()
+				o := offloadSrv
+				tasks = append(tasks, func() { _ = o.Close() })
 			}
 			if spaSrv != nil {
-				_ = spaSrv.Close()
+				s := spaSrv
+				tasks = append(tasks, func() { _ = s.Close() })
 			}
 			if srvCmd != nil {
-				pm.KillProcessTree(srvCmd)
+				c := srvCmd
+				tasks = append(tasks, func() { pm.KillProcessTree(c) })
 			}
+			runParallelCleanup(tasks...)
 		})
 	}
 	defer cleanup()
@@ -371,7 +398,7 @@ func runQA(args []string) error {
 	}
 
 	if spaSrv == nil {
-		config.CheckQABuildCompatibility(cwd, cfg.SitURL)
+		config.CheckQABuildCompatibilityFor(cwd, cfg.SitURL, fw)
 		srvCmd, srvExitCh, err = ensureQAServerRunning(cwd, qaPort, qaCmd, *skipBuild, interactive)
 		if err != nil {
 			return err
@@ -474,12 +501,16 @@ func runQADev(args []string) error {
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
+			var tasks []func()
 			if tunInst != nil {
-				tunInst.Close()
+				t := tunInst
+				tasks = append(tasks, t.Close)
 			}
 			if devCmd != nil {
-				pm.KillProcessTree(devCmd)
+				c := devCmd
+				tasks = append(tasks, func() { pm.KillProcessTree(c) })
 			}
+			runParallelCleanup(tasks...)
 		})
 	}
 	defer cleanup()
@@ -559,6 +590,7 @@ func startQATunnelAndWait(
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	select {
 	case sig := <-sigCh:

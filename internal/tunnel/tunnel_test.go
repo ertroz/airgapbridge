@@ -57,3 +57,11 @@ func TestGenerateHeaderEditorConfig(t *testing.T) {
 		t.Fatalf("unexpected destination: %s", r.To)
 	}
 }
+
+func BenchmarkEscapeRegex(b *testing.B) {
+	const input = "https://sit-app.company.com:8443/app(v1)+test"
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = EscapeRegex(input)
+	}
+}

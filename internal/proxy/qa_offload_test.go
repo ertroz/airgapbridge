@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestQAOffloadServesStaticAndForwardsSSRAndNextAuth(t *testing.T) {
@@ -230,6 +232,15 @@ func TestQAOffloadBasePathAndPathTraversalSafety(t *testing.T) {
 		_ = f.Close()
 		t.Fatal("expected openSafeFile to reject path traversal")
 	}
+
+	// openSafeFile must also reject symlink escapes via os.Root
+	symlinkPath := filepath.Join(staticDir, "escape.txt")
+	if err := os.Symlink(filepath.Join(projectDir, "secret.txt"), symlinkPath); err == nil {
+		if f, _, err := openSafeFile(staticDir, "escape.txt"); err == nil {
+			_ = f.Close()
+			t.Fatal("expected openSafeFile to reject symlink escaping root")
+		}
+	}
 }
 
 func TestDetectStaticSPADirAndStartQAStaticSPA(t *testing.T) {
@@ -350,5 +361,209 @@ func TestDetectStaticSPADirAndStartQAStaticSPA(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(cracoDir, "build", "index.html"), []byte("craco"), 0o644)
 	if _, lbl, _, ok := DetectStaticSPADir(cracoDir, "unknown"); !ok || lbl != "build" {
 		t.Fatalf("expected CRACO/CRA build/ detection, got ok=%v label=%q", ok, lbl)
+	}
+}
+
+func TestQAStaticSPAGzipETagRangeAndMutableRefresh(t *testing.T) {
+	dir := t.TempDir()
+	assetsDir := filepath.Join(dir, "assets")
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a compressible JS bundle (> 1 KiB)
+	bundle := strings.Repeat("export function hello(name){return 'hello '+name;}\n", 200)
+	if err := os.WriteFile(filepath.Join(assetsDir, "bundle.js"), []byte(bundle), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(dir, "index.html")
+	if err := os.WriteFile(indexPath, []byte("<html>v1</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := StartQAStaticSPA(QASPAOptions{
+		ListenPort: 0,
+		RootDir:    dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Disable automatic decompression so we can inspect raw Content-Encoding & wire size.
+	client := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", srv.Port)
+
+	// 1. Gzip request receives compressed bytes + ETag + Vary
+	req, _ := http.NewRequest(http.MethodGet, baseURL+"/assets/bundle.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding=gzip, got %q", resp.Header.Get("Content-Encoding"))
+	}
+	if !strings.Contains(resp.Header.Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("expected Vary: Accept-Encoding, got %q", resp.Header.Get("Vary"))
+	}
+	if len(wireBytes) >= len(bundle)/4 {
+		t.Fatalf("expected high gzip compression ratio: wire=%d raw=%d", len(wireBytes), len(bundle))
+	}
+	gzr, err := gzip.NewReader(strings.NewReader(string(wireBytes)))
+	if err != nil {
+		t.Fatalf("invalid gzip payload: %v", err)
+	}
+	decoded, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	if err != nil || string(decoded) != bundle {
+		t.Fatalf("gunzipped payload mismatch (err=%v, len=%d vs %d)", err, len(decoded), len(bundle))
+	}
+	etag := resp.Header.Get("ETag")
+	if etag == "" {
+		t.Fatal("expected non-empty ETag")
+	}
+
+	// 2. Conditional GET with matching ETag returns 304 Not Modified
+	req304, _ := http.NewRequest(http.MethodGet, baseURL+"/assets/bundle.js", nil)
+	req304.Header.Set("Accept-Encoding", "gzip")
+	req304.Header.Set("If-None-Match", etag)
+	resp304, err := client.Do(req304)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body304, _ := io.ReadAll(resp304.Body)
+	resp304.Body.Close()
+	if resp304.StatusCode != http.StatusNotModified || len(body304) != 0 {
+		t.Fatalf("expected 304 with empty body, got status=%d len=%d", resp304.StatusCode, len(body304))
+	}
+
+	// 3. Explicit gzip;q=0 must receive uncompressed bytes
+	reqNoGz, _ := http.NewRequest(http.MethodGet, baseURL+"/assets/bundle.js", nil)
+	reqNoGz.Header.Set("Accept-Encoding", "gzip;q=0")
+	respNoGz, err := client.Do(reqNoGz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBody, _ := io.ReadAll(respNoGz.Body)
+	respNoGz.Body.Close()
+	if respNoGz.Header.Get("Content-Encoding") != "" || string(rawBody) != bundle {
+		t.Fatalf("expected uncompressed response for gzip;q=0, got ce=%q len=%d", respNoGz.Header.Get("Content-Encoding"), len(rawBody))
+	}
+
+	// 4. Range request must return 206 Partial Content uncompressed
+	reqRange, _ := http.NewRequest(http.MethodGet, baseURL+"/assets/bundle.js", nil)
+	reqRange.Header.Set("Accept-Encoding", "gzip")
+	reqRange.Header.Set("Range", "bytes=0-15")
+	respRange, err := client.Do(reqRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeBody, _ := io.ReadAll(respRange.Body)
+	respRange.Body.Close()
+	if respRange.StatusCode != http.StatusPartialContent || respRange.Header.Get("Content-Encoding") != "" || string(rangeBody) != bundle[:16] {
+		t.Fatalf("expected 206 uncompressed range, got status=%d ce=%q body=%q", respRange.StatusCode, respRange.Header.Get("Content-Encoding"), string(rangeBody))
+	}
+
+	// 5. Mutable index.html updates on disk are reflected immediately
+	respV1, err := http.Get(baseURL + "/dashboard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bV1, _ := io.ReadAll(respV1.Body)
+	respV1.Body.Close()
+	if string(bV1) != "<html>v1</html>" {
+		t.Fatalf("expected v1, got %q", string(bV1))
+	}
+
+	futureTime := time.Now().Add(2 * time.Second)
+	if err := os.WriteFile(indexPath, []byte("<html>v2-updated</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(indexPath, futureTime, futureTime)
+
+	respV2, err := http.Get(baseURL + "/dashboard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bV2, _ := io.ReadAll(respV2.Body)
+	respV2.Body.Close()
+	if string(bV2) != "<html>v2-updated</html>" {
+		t.Fatalf("expected v2-updated after disk change, got %q", string(bV2))
+	}
+}
+
+func TestStaticAssetCacheEviction(t *testing.T) {
+	c := newStaticAssetCache(200)
+	c.put(&cachedStaticFile{key: "a", memBytes: 100})
+	c.put(&cachedStaticFile{key: "b", memBytes: 100})
+	c.put(&cachedStaticFile{key: "c", memBytes: 100})
+
+	if _, ok := c.get("a"); ok {
+		t.Fatal("expected oldest entry 'a' to be evicted")
+	}
+	if _, ok := c.get("b"); !ok {
+		t.Fatal("expected entry 'b' to remain")
+	}
+	if _, ok := c.get("c"); !ok {
+		t.Fatal("expected entry 'c' to remain")
+	}
+}
+
+func BenchmarkHasDotDotSegment(b *testing.B) {
+	paths := []string{
+		"/_next/static/chunks/main-app-123456.js",
+		"/portal/dashboard/users/42/settings",
+		"/assets/index-abcdef.css",
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if hasDotDotSegment(paths[i%len(paths)]) {
+			b.Fatal("unexpected true")
+		}
+	}
+}
+
+func BenchmarkQAStaticSPAGzipHit(b *testing.B) {
+	dir := b.TempDir()
+	assetsDir := filepath.Join(dir, "assets")
+	_ = os.MkdirAll(assetsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html></html>"), 0o644)
+	bundle := strings.Repeat("export const chunkData = 'airgapbridge-perf-test-payload';\n", 500)
+	_ = os.WriteFile(filepath.Join(assetsDir, "app-hash123.js"), []byte(bundle), 0o644)
+
+	rootFS, err := os.OpenRoot(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer rootFS.Close()
+
+	cache := newStaticAssetCache(staticCacheMaxTotalBytes)
+	req := httptest.NewRequest(http.MethodGet, "/assets/app-hash123.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+
+	// Warm cache
+	warmRec := httptest.NewRecorder()
+	serveSPAStatic(warmRec, req, rootFS, cache, "", "")
+	if warmRec.Code != http.StatusOK || warmRec.Header().Get("Content-Encoding") != "gzip" {
+		b.Fatalf("warmup failed: code=%d ce=%q", warmRec.Code, warmRec.Header().Get("Content-Encoding"))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		serveSPAStatic(rec, req, rootFS, cache, "", "")
+		if rec.Code != http.StatusOK {
+			b.Fatalf("unexpected status %d", rec.Code)
+		}
 	}
 }

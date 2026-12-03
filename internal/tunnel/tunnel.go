@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"airgapbridge/internal/config"
@@ -25,7 +26,6 @@ var (
 	tryCloudflareRe  = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
 	leadingBypassRe  = regexp.MustCompile(`^\^?(?:\\?\/)+`)
 	unescapedSlashRe = regexp.MustCompile(`([^\\])\/`)
-	regexMetaRe      = regexp.MustCompile(`[.*+?^${}()|[\]\\/]`)
 )
 
 type Instance struct {
@@ -67,7 +67,17 @@ type RequestlyRule struct {
 }
 
 func EscapeRegex(s string) string {
-	return regexMetaRe.ReplaceAllString(s, `\$0`)
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '.', '*', '+', '?', '^', '$', '{', '}', '(', ')', '|', '[', ']', '\\', '/':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func normalizeBypassPattern(pattern string) string {
@@ -300,9 +310,11 @@ func StartCloudflaredTunnel(localPort int, timeout time.Duration, protocol ...st
 	urlCh := make(chan string, 1)
 	exitCh := make(chan error, 1)
 
+	const maxLogLines = 15
 	var (
-		mu       sync.Mutex
-		logLines []string
+		mu           sync.Mutex
+		logLines     = make([]string, 0, maxLogLines)
+		doneScanning atomic.Bool
 	)
 	appendLog := func(line string) {
 		trimmed := strings.TrimSpace(line)
@@ -310,11 +322,13 @@ func StartCloudflaredTunnel(localPort int, timeout time.Duration, protocol ...st
 			return
 		}
 		mu.Lock()
-		defer mu.Unlock()
-		logLines = append(logLines, trimmed)
-		if len(logLines) > 15 {
-			logLines = logLines[len(logLines)-15:]
+		if len(logLines) < maxLogLines {
+			logLines = append(logLines, trimmed)
+		} else {
+			copy(logLines, logLines[1:])
+			logLines[maxLogLines-1] = trimmed
 		}
+		mu.Unlock()
 	}
 	recentLogs := func() string {
 		mu.Lock()
@@ -330,16 +344,20 @@ func StartCloudflaredTunnel(localPort int, timeout time.Duration, protocol ...st
 	scanPipe := func(r io.Reader) {
 		defer scanWG.Done()
 		scanner := bufio.NewScanner(r)
-		for scanner.Scan() {
+		for !doneScanning.Load() && scanner.Scan() {
 			line := scanner.Text()
 			appendLog(line)
 			if m := tryCloudflareRe.FindString(line); m != "" {
+				doneScanning.Store(true)
 				select {
 				case urlCh <- m:
 				default:
 				}
+				break
 			}
 		}
+		// Keep draining the pipe cheaply so cloudflared never blocks on a full pipe buffer.
+		_, _ = io.Copy(io.Discard, r)
 	}
 
 	go scanPipe(stdout)
@@ -349,16 +367,22 @@ func StartCloudflaredTunnel(localPort int, timeout time.Duration, protocol ...st
 		exitCh <- cmd.Wait()
 	}()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	select {
 	case tunnelURL := <-urlCh:
+		doneScanning.Store(true)
 		return &Instance{
 			URL:    tunnelURL,
 			Cmd:    cmd,
 			ExitCh: exitCh,
 		}, nil
 	case err := <-exitCh:
+		doneScanning.Store(true)
 		return nil, fmt.Errorf("cloudflared exited unexpectedly: %v%s", err, recentLogs())
-	case <-time.After(timeout):
+	case <-timer.C:
+		doneScanning.Store(true)
 		pm.KillProcessTree(cmd)
 		return nil, fmt.Errorf("timed out waiting for cloudflared tunnel URL after %s%s", timeout, recentLogs())
 	}
