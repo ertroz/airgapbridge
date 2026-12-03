@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"airgapbridge/internal/config"
 )
 
 func TestResolveCLIName(t *testing.T) {
@@ -49,6 +52,67 @@ func TestVersionAndHelpOutput(t *testing.T) {
 	if !strings.Contains(helpOut, "agb <command> [flags]") {
 		t.Fatalf("expected help output to mention agb usage, got:\n%s", helpOut)
 	}
+}
+
+func TestMaybeStartQAOffload(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".next", "static"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Disabled flag returns original qaPort with nil server
+	srv, port, err := maybeStartQAOffload(dir, config.FrameworkNextJS, 3000, true)
+	if err != nil || srv != nil || port != 3000 {
+		t.Fatalf("expected disabled offload to keep port 3000, got srv=%v port=%d err=%v", srv, port, err)
+	}
+
+	// Vite never uses Next.js static offload
+	srv, port, err = maybeStartQAOffload(dir, config.FrameworkVite, 4173, false)
+	if err != nil || srv != nil || port != 4173 {
+		t.Fatalf("expected Vite to skip offload, got srv=%v port=%d err=%v", srv, port, err)
+	}
+
+	// Next.js enables offload and binds ephemeral port
+	srv, port, err = maybeStartQAOffload(dir, config.FrameworkNextJS, 3000, false)
+	if err != nil {
+		t.Fatalf("maybeStartQAOffload failed: %v", err)
+	}
+	if srv == nil || port == 3000 || port <= 0 {
+		t.Fatalf("expected offload server on ephemeral port, got srv=%v port=%d", srv, port)
+	}
+	_ = srv.Close()
+}
+
+func TestMaybeStartQAStaticSPA(t *testing.T) {
+	viteDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(viteDir, "dist"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(viteDir, "dist", "index.html"), []byte("<html></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit --qa-command skips built-in Go SPA server
+	srv, _, err := maybeStartQAStaticSPA(viteDir, config.FrameworkVite, 0, true, false)
+	if err != nil || srv != nil {
+		t.Fatalf("expected explicit qa-command to skip Go SPA server, got srv=%v err=%v", srv, err)
+	}
+
+	// --no-static-offload skips built-in Go SPA server
+	srv, _, err = maybeStartQAStaticSPA(viteDir, config.FrameworkVite, 0, false, true)
+	if err != nil || srv != nil {
+		t.Fatalf("expected disabled flag to skip Go SPA server, got srv=%v err=%v", srv, err)
+	}
+
+	// Default Vite build starts Go SPA server with 0 Node.js
+	srv, label, err := maybeStartQAStaticSPA(viteDir, config.FrameworkVite, 0, false, false)
+	if err != nil {
+		t.Fatalf("maybeStartQAStaticSPA failed: %v", err)
+	}
+	if srv == nil || label != "dist" || srv.Port <= 0 {
+		t.Fatalf("expected Go SPA server for dist/, got srv=%v label=%q", srv, label)
+	}
+	_ = srv.Close()
 }
 
 func captureStdout(t *testing.T, fn func()) string {

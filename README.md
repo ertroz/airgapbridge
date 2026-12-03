@@ -14,7 +14,9 @@ Built with **pure Go standard library** (zero external dependencies).
    - Launches an isolated Chrome/Edge profile (`--user-data-dir` in OS temp folder) pointing to `sitUrl`.
    - Traffic to `sitUrl` (excluding `bypassPaths`) is routed to `http://127.0.0.1:<localPort>` with HMR WebSocket (`Upgrade`) support; Entra ID (`login.microsoftonline.com`), `bypassPaths`, and VPN-gated backend APIs pass through untouched.
 2. **`agb qa`**:
-   - Builds your production bundle (`buildCommand`, e.g. `pnpm build` / `npm run build`), serves the build output (`qaCommand`, e.g. `pnpm start` on port `3000` for Next.js or `pnpm preview` on port `4173` for Vite), opens a `cloudflared` tunnel (`https://*.trycloudflare.com`), copies the tunnel URL to your clipboard, and generates `airgapbridge-qa-rules.json` so QA can test your production build on `sitUrl` with real SSO.
+   - Builds your production bundle (`buildCommand`, e.g. `pnpm build` / `npm run build`), serves the build output (`qaCommand`, e.g. `pnpm start` on port `3000` for Next.js SSR or built-in Go static server for SPAs), opens a `cloudflared` tunnel (`https://*.trycloudflare.com`), copies the tunnel URL to your clipboard, and generates `airgapbridge-qa-rules.json` so QA can test your production build on `sitUrl` with real SSO.
+   - **Static SPAs (Vite / CRACO / CRA / Vue / Next.js `output: 'export'`):** serves `dist/`, `build/`, or `out/` directly from Go with SPA `index.html` fallback (**0 Node.js server processes** during QA).
+   - **Next.js SSR:** automatically runs a lightweight built-in static asset offload proxy in front of `qaPort` that serves `.next/static/*` (immutable) and `public/*` directly from Go while forwarding SSR, NextAuth, `/api/*`, and `/_next/image` to your Next.js server (reducing Node.js CPU/RAM load when sharing with multiple QA engineers).
 3. **`agb qa-dev`**:
    - Ensures your local dev server (`devCommand` on `localPort`) is running, opens a `cloudflared` tunnel, copies the tunnel URL to your clipboard, and generates `airgapbridge-qa-rules.json` when you want QA to test directly against your live dev server.
 
@@ -215,6 +217,7 @@ agb qa-dev
 | `--build-command <cmd>` | From `airgapbridge.config.json` | Override QA build command |
 | `--qa-command <cmd>` | From `airgapbridge.config.json` | Override QA serve/preview command |
 | `--skip-build` | `false` | Skip running the build command and serve existing build output |
+| `--no-static-offload` | `false` | Disable built-in Go static server (SPA) and Next.js static offload proxy |
 | `-o, --output <file>` | `airgapbridge-qa-rules.json` | Output filename for generated QA rules |
 | `--format <fmt>` | `header-editor` | QA rules output format: `header-editor` or `requestly` |
 | `--protocol <proto>` | `http2` | Cloudflared transport protocol: `http2`, `quic`, `auto` |
@@ -240,7 +243,7 @@ If your framework blocks requests from the SIT hostname or `*.trycloudflare.com`
   ```ts
   allowedDevOrigins: ['sit-app.company.com', '*.trycloudflare.com'],
   ```
-- **Vite (`vite.config.ts`) — for `dev` / `qa-dev` (`server`) and `qa` (`preview`):**
+- **Vite (`vite.config.ts`) — for `dev` / `qa-dev` (`server`) and `qa` (`preview` when `--no-static-offload` or custom `--qa-command` is used):**
   ```ts
   server: {
     cors: true,

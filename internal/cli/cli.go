@@ -257,6 +257,7 @@ func runQA(args []string) error {
 	buildCmdFlag := fs.String("build-command", "", "Override QA build command")
 	qaCmdFlag := fs.String("qa-command", "", "Override QA serve/preview command")
 	skipBuild := fs.Bool("skip-build", false, "Skip running build and serve existing build output")
+	noStaticOffload := fs.Bool("no-static-offload", false, "Disable built-in Go static server (SPA) and Next.js static offload proxy")
 	outputFile := fs.String("output", tunnel.QARulesFilename, "Output QA rules filename")
 	fs.StringVar(outputFile, "o", tunnel.QARulesFilename, "Output QA rules filename")
 	interactiveFlag := fs.Bool("interactive", false, "Attach terminal stdin/stdout to build & QA server (for password prompts like airgapvault)")
@@ -300,10 +301,10 @@ func runQA(args []string) error {
 		qaCmd = pm.AppendPortFlagIfDefaultPreview(qaCmd, qaPort)
 	}
 
-	config.CheckQABuildCompatibility(cwd, cfg.SitURL)
-
 	var srvCmd *exec.Cmd
 	var srvExitCh <-chan error
+	var spaSrv *proxy.QASPAServer
+	var offloadSrv *proxy.QAOffloadServer
 	var tunInst *tunnel.Instance
 
 	var cleanupOnce sync.Once
@@ -311,6 +312,12 @@ func runQA(args []string) error {
 		cleanupOnce.Do(func() {
 			if tunInst != nil {
 				tunInst.Close()
+			}
+			if offloadSrv != nil {
+				_ = offloadSrv.Close()
+			}
+			if spaSrv != nil {
+				_ = spaSrv.Close()
 			}
 			if srvCmd != nil {
 				pm.KillProcessTree(srvCmd)
@@ -341,12 +348,90 @@ func runQA(args []string) error {
 		fmt.Println("[airgapbridge] Build completed.")
 	}
 
-	srvCmd, srvExitCh, err = ensureQAServerRunning(cwd, qaPort, qaCmd, *skipBuild, interactive)
-	if err != nil {
-		return err
+	alreadyListening := *skipBuild && pm.IsPortListening(qaPort)
+	tunnelTargetPort := qaPort
+	modeLabel := "Build"
+
+	if !alreadyListening {
+		var spaLabel string
+		spaSrv, spaLabel, err = maybeStartQAStaticSPA(cwd, fw, qaPort, *qaCmdFlag != "", *noStaticOffload)
+		if err != nil {
+			return err
+		}
+		if spaSrv != nil {
+			tunnelTargetPort = spaSrv.Port
+			modeLabel = "Build · Go Static"
+			baseNote := ""
+			if spaSrv.BasePath != "" {
+				baseNote = " basePath=" + spaSrv.BasePath
+			}
+			fmt.Printf("[airgapbridge] Serving %s/ directly from Go (0 Node.js) on http://127.0.0.1:%d%s\n",
+				spaLabel, spaSrv.Port, baseNote)
+		}
 	}
 
-	return startQATunnelAndWait(cwd, cfg, qaPort, *protocolFlag, *formatFlag, *outputFile, "Build", &tunInst, srvExitCh, cleanup)
+	if spaSrv == nil {
+		config.CheckQABuildCompatibility(cwd, cfg.SitURL)
+		srvCmd, srvExitCh, err = ensureQAServerRunning(cwd, qaPort, qaCmd, *skipBuild, interactive)
+		if err != nil {
+			return err
+		}
+
+		offloadSrv, tunnelTargetPort, err = maybeStartQAOffload(cwd, fw, qaPort, *noStaticOffload)
+		if err != nil {
+			return err
+		}
+		if offloadSrv != nil {
+			fmt.Printf("[airgapbridge] Static asset offload active on http://127.0.0.1:%d -> http://127.0.0.1:%d (%s)\n",
+				offloadSrv.Port, qaPort, offloadSrv.Summary())
+		}
+	}
+
+	return startQATunnelAndWait(cwd, cfg, qaPort, tunnelTargetPort, *protocolFlag, *formatFlag, *outputFile, modeLabel, &tunInst, srvExitCh, cleanup)
+}
+
+func maybeStartQAStaticSPA(cwd string, fw config.Framework, qaPort int, hasExplicitQACmd, disabled bool) (*proxy.QASPAServer, string, error) {
+	if disabled || hasExplicitQACmd {
+		return nil, "", nil
+	}
+	spaDir, label, basePath, ok := proxy.DetectStaticSPADir(cwd, string(fw))
+	if !ok {
+		return nil, "", nil
+	}
+	srv, err := proxy.StartQAStaticSPA(proxy.QASPAOptions{
+		ListenPort: qaPort,
+		RootDir:    spaDir,
+		BasePath:   basePath,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return srv, label, nil
+}
+
+func maybeStartQAOffload(cwd string, fw config.Framework, qaPort int, disabled bool) (*proxy.QAOffloadServer, int, error) {
+	if disabled || fw == config.FrameworkVite {
+		return nil, qaPort, nil
+	}
+	staticDir, publicDir, hasStatic := proxy.DetectNextStaticDirs(cwd)
+	if !hasStatic {
+		return nil, qaPort, nil
+	}
+	if fw != config.FrameworkNextJS && staticDir == "" {
+		return nil, qaPort, nil
+	}
+	basePath := proxy.DetectNextBasePath(cwd)
+	srv, err := proxy.StartQAOffload(proxy.QAOffloadOptions{
+		UpstreamPort: qaPort,
+		ListenPort:   0,
+		StaticDir:    staticDir,
+		PublicDir:    publicDir,
+		BasePath:     basePath,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return srv, srv.Port, nil
 }
 
 func runQADev(args []string) error {
@@ -404,12 +489,13 @@ func runQADev(args []string) error {
 		return err
 	}
 
-	return startQATunnelAndWait(cwd, cfg, localPort, *protocolFlag, *formatFlag, *outputFile, "Dev Server", &tunInst, devExitCh, cleanup)
+	return startQATunnelAndWait(cwd, cfg, localPort, localPort, *protocolFlag, *formatFlag, *outputFile, "Dev Server", &tunInst, devExitCh, cleanup)
 }
 
 func startQATunnelAndWait(
 	cwd string,
 	cfg *config.Config,
+	upstreamPort int,
 	targetPort int,
 	protocol string,
 	format string,
@@ -450,10 +536,15 @@ func startQATunnelAndWait(
 		extName = "Requestly"
 	}
 
+	localDisplay := fmt.Sprintf("http://localhost:%d", targetPort)
+	if upstreamPort > 0 && upstreamPort != targetPort {
+		localDisplay = fmt.Sprintf("http://localhost:%d (static offload on :%d)", upstreamPort, targetPort)
+	}
+
 	fmt.Println("\n============================================================")
 	fmt.Printf("  AirgapBridge QA Tunnel Ready (%s)\n", modeLabel)
 	fmt.Println("============================================================")
-	fmt.Printf("  Local URL:   http://localhost:%d\n", targetPort)
+	fmt.Printf("  Local URL:   %s\n", localDisplay)
 	fmt.Printf("  Tunnel URL:  %s%s\n", tunInst.URL, copiedSuffix)
 	fmt.Printf("  SIT Domain:  %s\n", cfg.SitURL)
 	fmt.Printf("  Rules File:  %s (%s)\n", filepath.Base(rulesPath), extName)
