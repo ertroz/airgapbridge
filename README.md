@@ -25,7 +25,7 @@ Built with **pure Go standard library** (zero external dependencies).
 ## Installation
 
 ### Option 1: Quick Install via `curl` (Recommended — No Go Required)
-*(Uses `releases/latest/download` — or replace with `releases/download/v1.3.0` to pin a specific version.)*
+*(Uses `releases/latest/download` — or replace with `releases/download/v1.4.1` to pin a specific version.)*
 
 #### macOS (Apple Silicon & Intel) — Raw Binary
 ```bash
@@ -88,16 +88,74 @@ GOOS=windows GOARCH=amd64 go build -o ./bin/agb-windows-amd64.exe ./cmd/agb
 
 *(Note: `./cmd/airgapbridge` is still kept as a backward-compatible entrypoint wrapper if any local build script references it.)*
 
-### Upgrading
-- **From GitHub Releases (macOS/Linux):** re-run the Option 1 `curl` command above to install `/usr/local/bin/agb`, then verify with `agb --version`. (If upgrading from `airgapbridge` <= `v1.2.0`, you can optionally symlink `sudo ln -sf /usr/local/bin/agb /usr/local/bin/airgapbridge`.)
-- **From Source (without local Go, using Docker on macOS):**
-  ```bash
-  ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-  docker run --rm -v "$PWD:/app" -w /app -e GOOS=darwin -e GOARCH="$ARCH" golang:1.24 \
-    go build -ldflags="-s -w" -o agb ./cmd/agb
-  sudo mv agb /usr/local/bin/agb
-  agb --version
-  ```
+---
+
+## Updating
+
+### Option 1: Built-in Self-Update (`agb update`, available in `v1.4.1+` — Recommended)
+
+```bash
+# Check if a newer release is available without installing
+agb update --check
+
+# Update to the latest GitHub Release
+agb update
+
+# On macOS/Linux, if /usr/local/bin requires elevated permissions:
+sudo agb update
+
+# Install or roll back to a specific version
+agb update --version v1.4.1
+```
+
+*(Tip: if you hit GitHub API rate limits on a corporate VPN, export `GITHUB_TOKEN=<your-token>` before running `agb update`.)*
+
+### Option 2: Manual Update from GitHub Releases (required if currently on `< v1.4.1`)
+
+#### macOS (Apple Silicon & Intel)
+```bash
+case "$(uname -m)" in arm64|aarch64) ARCH=arm64;; *) ARCH=amd64;; esac
+curl -fsSL -o agb \
+  "https://github.com/ertroz/airgapbridge/releases/latest/download/agb-darwin-${ARCH}"
+chmod +x agb && sudo mv agb /usr/local/bin/agb
+agb --version
+```
+
+#### Linux (amd64)
+```bash
+curl -fsSL -o agb \
+  "https://github.com/ertroz/airgapbridge/releases/latest/download/agb-linux-amd64"
+chmod +x agb && sudo mv agb /usr/local/bin/agb
+agb --version
+```
+
+#### Windows (PowerShell)
+```powershell
+Invoke-WebRequest -Uri "https://github.com/ertroz/airgapbridge/releases/latest/download/agb-windows-amd64.exe" -OutFile "$env:USERPROFILE\bin\agb.exe"
+agb --version
+```
+
+*(If upgrading from `airgapbridge` <= `v1.2.0`, you can optionally keep a compatibility symlink: `sudo ln -sf /usr/local/bin/agb /usr/local/bin/airgapbridge`.)*
+
+### Option 3: Update from Local Source
+
+#### With local Go 1.24+
+```bash
+git pull origin main
+go build -ldflags="-s -w" -o agb ./cmd/agb
+sudo mv agb /usr/local/bin/agb
+agb --version
+```
+
+#### Without local Go (using Docker on macOS)
+```bash
+git pull origin main
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+docker run --rm -v "$PWD:/app" -w /app -e GOOS=darwin -e GOARCH="$ARCH" golang:1.24 \
+  go build -ldflags="-s -w" -o agb ./cmd/agb
+sudo mv agb /usr/local/bin/agb
+agb --version
+```
 
 ---
 
@@ -183,6 +241,7 @@ agb qa-dev
 | `agb dev [flags]` | Start local dev server, selective TLS proxy, and isolated browser |
 | `agb qa [flags]` | Build production bundle, serve build output, start `cloudflared` tunnel, and generate QA rules |
 | `agb qa-dev [flags]` | Start local dev server, `cloudflared` tunnel, and generate QA rules |
+| `agb update [flags]` | Update `agb` to the latest (or pinned) GitHub Release |
 | `agb version` | Print CLI version (`-v`, `--version`) |
 | `agb help` | Show help (`-h`, `--help`) |
 
@@ -232,6 +291,13 @@ agb qa-dev
 | `--format <fmt>` | `header-editor` | QA rules output format: `header-editor` or `requestly` |
 | `--protocol <proto>` | `http2` | Cloudflared transport protocol: `http2`, `quic`, `auto` |
 | `-i, --interactive` | `false` | Attach terminal stdin/stdout to dev server |
+
+### `agb update` Flags
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--check` | `false` | Check if a newer release is available without downloading or installing |
+| `--version <ver>` | *(latest)* | Install a specific release tag (e.g. `v1.4.1` or `1.4.1`) |
+| `--force` | `false` | Re-download and replace even if already on the target version |
 
 ---
 

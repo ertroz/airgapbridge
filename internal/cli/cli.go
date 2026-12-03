@@ -21,9 +21,10 @@ import (
 	"airgapbridge/internal/pm"
 	"airgapbridge/internal/proxy"
 	"airgapbridge/internal/tunnel"
+	"airgapbridge/internal/updater"
 )
 
-const Version = "1.3.0"
+var Version = "1.4.1"
 
 func resolveCLIName(arg0 string) string {
 	base := arg0
@@ -61,6 +62,8 @@ func Run(args []string) int {
 		err = runQA(rest)
 	case "qa-dev":
 		err = runQADev(rest)
+	case "update":
+		err = runUpdate(cliName, rest)
 	case "version", "-v", "--version":
 		fmt.Printf("%s v%s\n", cliName, Version)
 		return 0
@@ -91,11 +94,12 @@ Commands:
   dev        Start local dev server, selective TLS proxy, and isolated browser for SSO dev
   qa         Build production bundle, serve build output via cloudflared, and generate QA rules
   qa-dev     Expose local dev server via cloudflared and generate QA rules
+  update     Update %s to the latest release from GitHub
   version    Print CLI version
   help       Show this help message
 
 Run "%s <command> --help" for command-specific flags.
-`, cliName, Version, cliName, config.ConfigFilename, cliName)
+`, cliName, Version, cliName, config.ConfigFilename, cliName, cliName)
 }
 
 func runParallelCleanup(fns ...func()) {
@@ -157,6 +161,39 @@ func runInit(cliName string, args []string) error {
 	fmt.Printf("  1. Run \"%s dev\"    for local SSO development\n", cliName)
 	fmt.Printf("  2. Run \"%s qa\"     to build & share a production build with QA\n", cliName)
 	fmt.Printf("  3. Run \"%s qa-dev\" to share the live dev server with QA\n", cliName)
+	return nil
+}
+
+func runUpdate(cliName string, args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	checkOnly := fs.Bool("check", false, "Check if a newer release is available without installing")
+	targetVersion := fs.String("version", "", "Install a specific release version (e.g. v1.4.1)")
+	force := fs.Bool("force", false, "Re-download and replace even if already on the target version")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	_, err := updater.Run(ctx, updater.Options{
+		CurrentVersion: Version,
+		TargetVersion:  *targetVersion,
+		CheckOnly:      *checkOnly,
+		Force:          *force,
+		CLIName:        cliName,
+	})
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			fmt.Println("\n[airgapbridge] Update canceled.")
+			return nil
+		}
+		return err
+	}
 	return nil
 }
 

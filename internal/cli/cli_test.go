@@ -52,6 +52,14 @@ func TestVersionAndHelpOutput(t *testing.T) {
 	if !strings.Contains(helpOut, "agb <command> [flags]") {
 		t.Fatalf("expected help output to mention agb usage, got:\n%s", helpOut)
 	}
+	if !strings.Contains(helpOut, "update") {
+		t.Fatalf("expected help output to list update command, got:\n%s", helpOut)
+	}
+
+	code := Run([]string{"agb", "update", "--help"})
+	if code != 0 {
+		t.Fatalf("expected agb update --help to exit 0, got %d", code)
+	}
 }
 
 func TestMaybeStartQAOffload(t *testing.T) {
